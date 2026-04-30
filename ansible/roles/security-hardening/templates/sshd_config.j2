@@ -1,0 +1,61 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# /etc/ssh/sshd_config — Managed by Ansible (role: security-hardening)
+# DO NOT EDIT MANUALLY — changes will be overwritten
+# ──────────────────────────────────────────────────────────────────────────────
+
+# ─── Network ──────────────────────────────────────────────────────────────────
+Port {{ security_ssh_port }}
+AddressFamily inet
+ListenAddress 0.0.0.0
+
+# ─── Host Keys ────────────────────────────────────────────────────────────────
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostKey /etc/ssh/ssh_host_rsa_key
+
+# ─── Authentication ───────────────────────────────────────────────────────────
+PermitRootLogin {{ security_ssh_permit_root_login }}
+PasswordAuthentication {{ security_ssh_password_authentication }}
+ChallengeResponseAuthentication no
+PubkeyAuthentication yes
+AuthorizedKeysFile .ssh/authorized_keys
+UsePAM yes
+MaxAuthTries {{ security_ssh_max_auth_tries }}
+MaxSessions 10
+LoginGraceTime 60
+
+{% if security_ssh_allowed_users | length > 0 %}
+AllowUsers {{ security_ssh_allowed_users | join(' ') }}
+{% endif %}
+
+# ─── Cryptography (Modern, CIS-compliant) ────────────────────────────────────
+Ciphers {{ security_ssh_ciphers | join(',') }}
+MACs {{ security_ssh_macs | join(',') }}
+KexAlgorithms {{ security_ssh_kex_algorithms | join(',') }}
+HostKeyAlgorithms ssh-ed25519,rsa-sha2-512,rsa-sha2-256
+
+# ─── Session ──────────────────────────────────────────────────────────────────
+ClientAliveInterval {{ security_ssh_client_alive_interval }}
+ClientAliveCountMax {{ security_ssh_client_alive_count_max }}
+TCPKeepAlive no
+
+# ─── Security ─────────────────────────────────────────────────────────────────
+X11Forwarding {{ security_ssh_x11_forwarding }}
+X11UseLocalhost yes
+AllowAgentForwarding no
+AllowTcpForwarding no
+PermitTunnel no
+GatewayPorts no
+PermitEmptyPasswords no
+PermitUserEnvironment no
+StrictModes yes
+IgnoreRhosts yes
+HostbasedAuthentication no
+
+# ─── Logging ──────────────────────────────────────────────────────────────────
+LogLevel VERBOSE
+SyslogFacility AUTH
+
+# ─── Banner ───────────────────────────────────────────────────────────────────
+Banner /etc/issue.net
+PrintLastLog yes
+PrintMotd no

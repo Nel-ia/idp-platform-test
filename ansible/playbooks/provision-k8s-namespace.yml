@@ -1,0 +1,247 @@
+---
+# ──────────────────────────────────────────────────────────────────────────────
+# Playbook: provision-k8s-namespace.yml
+# Description: Self-service Kubernetes namespace with RBAC, quotas, policies
+# Triggered by: Backstage self-service portal
+# ──────────────────────────────────────────────────────────────────────────────
+
+- name: Provision Kubernetes Namespace
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    namespace: "{{ namespace | mandatory }}"
+    owner: "{{ owner | mandatory }}"
+    environment: "{{ environment | default('dev') }}"
+    team: "{{ team | default(owner) }}"
+    cost_center: "{{ cost_center | default('unknown') }}"
+
+    # Resource quotas by environment tier
+    quota_profiles:
+      small:
+        cpu_requests: "500m"
+        cpu_limits: "2"
+        memory_requests: "512Mi"
+        memory_limits: "4Gi"
+        pods: "10"
+        services: "5"
+        pvcs: "3"
+      medium:
+        cpu_requests: "2"
+        cpu_limits: "8"
+        memory_requests: "2Gi"
+        memory_limits: "16Gi"
+        pods: "30"
+        services: "15"
+        pvcs: "10"
+      large:
+        cpu_requests: "8"
+        cpu_limits: "32"
+        memory_requests: "8Gi"
+        memory_limits: "64Gi"
+        pods: "100"
+        services: "30"
+        pvcs: "30"
+
+    quota_profile: "{{ quota_tier | default('small') }}"
+    quota: "{{ quota_profiles[quota_profile] }}"
+
+  tasks:
+    - name: Display namespace provisioning info
+      ansible.builtin.debug:
+        msg:
+          - "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          - "  Provisioning K8s Namespace"
+          - "  Namespace  : {{ namespace }}"
+          - "  Owner      : {{ owner }}"
+          - "  Team       : {{ team }}"
+          - "  Quota      : {{ quota_profile }}"
+          - "  Environment: {{ environment }}"
+          - "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+    # ─── Namespace ──────────────────────────────────────────────────────────
+    - name: Create Namespace
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: "{{ namespace }}"
+            labels:
+              app.kubernetes.io/managed-by: idp-platform
+              idp.platform/owner: "{{ owner }}"
+              idp.platform/team: "{{ team }}"
+              idp.platform/environment: "{{ environment }}"
+              idp.platform/cost-center: "{{ cost_center }}"
+            annotations:
+              idp.platform/provisioned-by: ansible
+              idp.platform/ticket: "{{ ticket_id | default('manual') }}"
+              idp.platform/provisioned-at: "{{ lookup('pipe', 'date --iso-8601=seconds') }}"
+
+    # ─── Resource Quota ──────────────────────────────────────────────────────
+    - name: Apply ResourceQuota
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: ResourceQuota
+          metadata:
+            name: "{{ namespace }}-quota"
+            namespace: "{{ namespace }}"
+            labels:
+              app.kubernetes.io/managed-by: idp-platform
+          spec:
+            hard:
+              requests.cpu: "{{ quota.cpu_requests }}"
+              limits.cpu: "{{ quota.cpu_limits }}"
+              requests.memory: "{{ quota.memory_requests }}"
+              limits.memory: "{{ quota.memory_limits }}"
+              pods: "{{ quota.pods }}"
+              services: "{{ quota.services }}"
+              persistentvolumeclaims: "{{ quota.pvcs }}"
+              secrets: "20"
+              configmaps: "30"
+
+    # ─── LimitRange ──────────────────────────────────────────────────────────
+    - name: Apply LimitRange (default container limits)
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: LimitRange
+          metadata:
+            name: "{{ namespace }}-limitrange"
+            namespace: "{{ namespace }}"
+          spec:
+            limits:
+              - type: Container
+                default:
+                  cpu: "500m"
+                  memory: "256Mi"
+                defaultRequest:
+                  cpu: "100m"
+                  memory: "128Mi"
+                max:
+                  cpu: "4"
+                  memory: "8Gi"
+                min:
+                  cpu: "10m"
+                  memory: "32Mi"
+              - type: PersistentVolumeClaim
+                max:
+                  storage: "50Gi"
+                min:
+                  storage: "1Gi"
+
+    # ─── RBAC ────────────────────────────────────────────────────────────────
+    - name: Create namespace admin RoleBinding
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: RoleBinding
+          metadata:
+            name: "{{ namespace }}-admin"
+            namespace: "{{ namespace }}"
+          subjects:
+            - kind: Group
+              name: "idp:team:{{ team }}"
+              apiGroup: rbac.authorization.k8s.io
+          roleRef:
+            kind: ClusterRole
+            name: admin
+            apiGroup: rbac.authorization.k8s.io
+
+    - name: Create readonly RoleBinding for monitoring
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: RoleBinding
+          metadata:
+            name: "{{ namespace }}-view"
+            namespace: "{{ namespace }}"
+          subjects:
+            - kind: Group
+              name: "idp:platform-team"
+              apiGroup: rbac.authorization.k8s.io
+          roleRef:
+            kind: ClusterRole
+            name: view
+            apiGroup: rbac.authorization.k8s.io
+
+    # ─── NetworkPolicy ───────────────────────────────────────────────────────
+    - name: Apply default-deny NetworkPolicy
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: networking.k8s.io/v1
+          kind: NetworkPolicy
+          metadata:
+            name: default-deny-all
+            namespace: "{{ namespace }}"
+          spec:
+            podSelector: {}
+            policyTypes: [Ingress, Egress]
+
+    - name: Allow intra-namespace communication
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: networking.k8s.io/v1
+          kind: NetworkPolicy
+          metadata:
+            name: allow-same-namespace
+            namespace: "{{ namespace }}"
+          spec:
+            podSelector: {}
+            policyTypes: [Ingress, Egress]
+            ingress:
+              - from:
+                  - podSelector: {}
+            egress:
+              - to:
+                  - podSelector: {}
+              - to: []  # Allow DNS
+                ports:
+                  - protocol: UDP
+                    port: 53
+
+    - name: Allow ingress from nginx ingress controller
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: networking.k8s.io/v1
+          kind: NetworkPolicy
+          metadata:
+            name: allow-ingress-controller
+            namespace: "{{ namespace }}"
+          spec:
+            podSelector: {}
+            ingress:
+              - from:
+                  - namespaceSelector:
+                      matchLabels:
+                        kubernetes.io/metadata.name: ingress-nginx
+
+    # ─── Default ServiceAccount ──────────────────────────────────────────────
+    - name: Patch default ServiceAccount (disable automount)
+      kubernetes.core.k8s:
+        state: patched
+        kind: ServiceAccount
+        name: default
+        namespace: "{{ namespace }}"
+        definition:
+          automountServiceAccountToken: false
+
+    # ─── Summary ─────────────────────────────────────────────────────────────
+    - name: Provisioning complete
+      ansible.builtin.debug:
+        msg:
+          - "✅ Namespace '{{ namespace }}' provisioned successfully!"
+          - "   Quota profile : {{ quota_profile }}"
+          - "   CPU limits    : {{ quota.cpu_requests }} / {{ quota.cpu_limits }}"
+          - "   Memory limits : {{ quota.memory_requests }} / {{ quota.memory_limits }}"
+          - "   Max pods      : {{ quota.pods }}"

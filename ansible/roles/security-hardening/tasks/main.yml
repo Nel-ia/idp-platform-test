@@ -1,0 +1,203 @@
+---
+# ──────────────────────────────────────────────────────────────────────────────
+# Role: security-hardening
+# Description: CIS Benchmark Level 1 hardening for Linux servers
+# Covers: SSH, firewall (nftables), auditd, PAM, file permissions
+# ──────────────────────────────────────────────────────────────────────────────
+
+# ─── SSH Hardening ────────────────────────────────────────────────────────────
+- name: Harden SSH configuration
+  ansible.builtin.template:
+    src: sshd_config.j2
+    dest: /etc/ssh/sshd_config
+    owner: root
+    group: root
+    mode: "0600"
+    validate: sshd -t -f %s
+  notify: Restart sshd
+  tags: ssh
+
+- name: Ensure SSH directory permissions
+  ansible.builtin.file:
+    path: /etc/ssh
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  tags: ssh
+
+- name: Generate strong SSH host keys (ED25519 + RSA 4096)
+  ansible.builtin.command: >
+    ssh-keygen -t {{ item.type }} -b {{ item.bits | default('') }} -f /etc/ssh/{{ item.file }} -N ''
+  args:
+    creates: /etc/ssh/{{ item.file }}
+  loop:
+    - { type: ed25519, file: ssh_host_ed25519_key }
+    - { type: rsa, bits: 4096, file: ssh_host_rsa_key }
+  notify: Restart sshd
+  tags: ssh
+
+# ─── Firewall (nftables) ──────────────────────────────────────────────────────
+- name: Install nftables
+  ansible.builtin.package:
+    name: nftables
+    state: present
+  tags: firewall
+
+- name: Deploy nftables ruleset
+  ansible.builtin.template:
+    src: nftables.conf.j2
+    dest: /etc/nftables.conf
+    owner: root
+    group: root
+    mode: "0640"
+    validate: nft -c -f %s
+  notify: Reload nftables
+  tags: firewall
+
+- name: Enable and start nftables
+  ansible.builtin.service:
+    name: nftables
+    state: started
+    enabled: true
+  tags: firewall
+
+# ─── Auditd ───────────────────────────────────────────────────────────────────
+- name: Install auditd
+  ansible.builtin.package:
+    name: [auditd, audispd-plugins]
+    state: present
+  tags: audit
+
+- name: Deploy audit rules (CIS Benchmark)
+  ansible.builtin.template:
+    src: audit.rules.j2
+    dest: /etc/audit/rules.d/99-hardening.rules
+    mode: "0640"
+  notify: Restart auditd
+  tags: audit
+
+- name: Configure auditd
+  ansible.builtin.template:
+    src: auditd.conf.j2
+    dest: /etc/audit/auditd.conf
+    mode: "0640"
+  notify: Restart auditd
+  tags: audit
+
+- name: Enable and start auditd
+  ansible.builtin.service:
+    name: auditd
+    state: started
+    enabled: true
+  tags: audit
+
+# ─── PAM Hardening ────────────────────────────────────────────────────────────
+- name: Install libpam-pwquality
+  ansible.builtin.package:
+    name: libpam-pwquality
+    state: present
+  when: ansible_os_family == 'Debian'
+  tags: pam
+
+- name: Configure password quality policy
+  ansible.builtin.template:
+    src: pwquality.conf.j2
+    dest: /etc/security/pwquality.conf
+    mode: "0644"
+  tags: pam
+
+- name: Configure login.defs
+  ansible.builtin.template:
+    src: login.defs.j2
+    dest: /etc/login.defs
+    mode: "0644"
+  tags: pam
+
+# ─── File Permissions (CIS) ───────────────────────────────────────────────────
+- name: Set critical file permissions
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    owner: "{{ item.owner | default('root') }}"
+    group: "{{ item.group | default('root') }}"
+    mode: "{{ item.mode }}"
+  loop: "{{ security_critical_file_permissions }}"
+  ignore_errors: true  # Some files may not exist on all distros
+  tags: permissions
+
+# ─── Disable Unused Services ──────────────────────────────────────────────────
+- name: Disable unused services
+  ansible.builtin.service:
+    name: "{{ item }}"
+    state: stopped
+    enabled: false
+  loop: "{{ security_disabled_services }}"
+  ignore_errors: true  # Service may not exist
+  tags: services
+
+# ─── Fail2ban ─────────────────────────────────────────────────────────────────
+- name: Configure fail2ban
+  ansible.builtin.template:
+    src: jail.local.j2
+    dest: /etc/fail2ban/jail.local
+    mode: "0644"
+  notify: Restart fail2ban
+  tags: fail2ban
+
+- name: Enable and start fail2ban
+  ansible.builtin.service:
+    name: fail2ban
+    state: started
+    enabled: true
+  tags: fail2ban
+
+# ─── AIDE (File Integrity Monitoring) ────────────────────────────────────────
+- name: Install AIDE
+  ansible.builtin.package:
+    name: aide
+    state: present
+  when: security_install_aide | default(true)
+  tags: aide
+
+- name: Configure AIDE
+  ansible.builtin.template:
+    src: aide.conf.j2
+    dest: /etc/aide/aide.conf
+    mode: "0640"
+  when: security_install_aide | default(true)
+  tags: aide
+
+- name: Initialize AIDE database (first run)
+  ansible.builtin.command: aide --init --config /etc/aide/aide.conf
+  args:
+    creates: /var/lib/aide/aide.db.new
+  when: security_install_aide | default(true)
+  tags: aide
+
+- name: Schedule daily AIDE check
+  ansible.builtin.cron:
+    name: "AIDE integrity check"
+    hour: "3"
+    minute: "0"
+    job: "/usr/bin/aide --check --config /etc/aide/aide.conf | mail -s 'AIDE Report: {{ inventory_hostname }}' {{ security_alert_email }}"
+    user: root
+  when:
+    - security_install_aide | default(true)
+    - security_alert_email is defined
+  tags: aide
+
+# ─── CIS Compliance Report ────────────────────────────────────────────────────
+- name: Run CIS compliance check
+  ansible.builtin.script: files/cis-check.sh
+  register: cis_result
+  changed_when: false
+  ignore_errors: true
+  tags: compliance
+
+- name: Save compliance report
+  ansible.builtin.copy:
+    content: "{{ cis_result.stdout }}"
+    dest: /var/log/idp-cis-compliance.log
+    mode: "0640"
+  when: cis_result.stdout is defined
+  tags: compliance

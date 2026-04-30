@@ -1,0 +1,62 @@
+---
+# ──────────────────────────────────────────────────────────────────────────────
+# group_vars/all/vars.yml — Variables applied to ALL hosts
+# ──────────────────────────────────────────────────────────────────────────────
+
+# ─── IDP Platform ─────────────────────────────────────────────────────────────
+idp_platform_version: "1.0.0"
+idp_organization: "Nel-IA"
+idp_domain: "idp-platform.example.com"
+
+# ─── Common ───────────────────────────────────────────────────────────────────
+common_timezone: Europe/Paris
+common_configure_ntp: true
+common_disable_swap: false
+common_unattended_upgrades: true
+
+common_packages:
+  - curl
+  - wget
+  - vim
+  - git
+  - htop
+  - iotop
+  - jq
+  - unzip
+  - tar
+  - ca-certificates
+  - gnupg
+  - lsb-release
+  - net-tools
+  - tcpdump
+  - strace
+  - lsof
+  - rsync
+  - fail2ban
+
+# ─── Monitoring Agent ─────────────────────────────────────────────────────────
+monitoring_prometheus_url: "http://prometheus.monitoring.svc.cluster.local:9090"
+monitoring_alertmanager_url: "http://alertmanager.monitoring.svc.cluster.local:9093"
+node_exporter_version: "1.7.0"
+node_exporter_port: 9100
+
+# ─── Security ─────────────────────────────────────────────────────────────────
+security_ssh_port: 22
+security_ssh_permit_root_login: "no"
+security_ssh_password_authentication: "no"
+security_fail2ban_ssh_maxretry: 5
+security_install_aide: true
+
+# ─── Docker ───────────────────────────────────────────────────────────────────
+docker_version: "25.0"
+docker_compose_version: "2.24.6"
+docker_users: []  # Add users to docker group: ["ec2-user"]
+
+# ─── PostgreSQL ───────────────────────────────────────────────────────────────
+postgresql_version: "16"
+postgresql_port: 5432
+
+# ─── Nginx ────────────────────────────────────────────────────────────────────
+nginx_version: "1.25"
+nginx_worker_processes: auto
+nginx_worker_connections: 1024

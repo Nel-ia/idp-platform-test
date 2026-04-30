@@ -1,0 +1,70 @@
+---
+# ─── common role — default variables ─────────────────────────────────────────
+# Override in group_vars/ or host_vars/ as needed
+
+common_timezone: Europe/Paris
+
+common_packages:
+  - curl
+  - wget
+  - vim
+  - git
+  - htop
+  - iotop
+  - jq
+  - unzip
+  - tar
+  - ca-certificates
+  - gnupg
+  - lsb-release
+  - net-tools
+  - tcpdump
+  - strace
+  - lsof
+  - rsync
+  - python3-pip
+  - fail2ban
+
+common_packages_remove:
+  - telnet
+  - rsh-client
+  - talk
+  - ntalk
+
+common_configure_ntp: true
+
+common_disable_swap: false
+
+common_unattended_upgrades: true
+
+common_users: []
+common_groups: []
+common_sudoers: []
+
+# ─── Sysctl hardening ─────────────────────────────────────────────────────────
+common_sysctl_params:
+  # IP Spoofing protection
+  net.ipv4.conf.all.rp_filter: 1
+  net.ipv4.conf.default.rp_filter: 1
+  # Ignore ICMP broadcast requests
+  net.ipv4.icmp_echo_ignore_broadcasts: 1
+  # Disable source routing
+  net.ipv4.conf.all.accept_source_route: 0
+  net.ipv6.conf.all.accept_source_route: 0
+  # Log Martians
+  net.ipv4.conf.all.log_martians: 1
+  # Ignore bogus ICMP
+  net.ipv4.icmp_ignore_bogus_error_responses: 1
+  # Enable SYN cookies (SYN flood protection)
+  net.ipv4.tcp_syncookies: 1
+  # Disable IPv6 redirect acceptance
+  net.ipv6.conf.all.accept_redirects: 0
+  net.ipv4.conf.all.accept_redirects: 0
+  # Disable IPv6 if not needed
+  net.ipv6.conf.all.disable_ipv6: 1
+  # Kernel pointer restriction
+  kernel.kptr_restrict: 2
+  # Restrict dmesg access
+  kernel.dmesg_restrict: 1
+  # Prevent core dumps
+  fs.suid_dumpable: 0

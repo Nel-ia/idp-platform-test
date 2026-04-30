@@ -1,0 +1,167 @@
+name: 🏗️ IDP Platform CI
+
+on:
+  push:
+    branches: [main, develop, "feature/**"]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  # ─── Ansible Lint & Validation ────────────────────────────────────────────
+  ansible-lint:
+    name: 🎭 Ansible Lint & Syntax Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Ansible & tools
+        run: |
+          pip install ansible-core==2.16.* ansible-lint==24.* yamllint molecule molecule-plugins[docker]
+
+      - name: Install Ansible collections
+        run: ansible-galaxy collection install -r ansible/collections/requirements.yml
+
+      - name: YAML Lint
+        run: yamllint ansible/ -c ansible/.yamllint.yml
+
+      - name: Ansible Lint
+        run: ansible-lint ansible/ --profile production
+
+      - name: Syntax check — all playbooks
+        run: |
+          for playbook in ansible/playbooks/*.yml; do
+            echo "Checking: $playbook"
+            ansible-playbook --syntax-check "$playbook" \
+              -i ansible/inventory/localhost.ini \
+              --extra-vars "@ansible/inventory/group_vars/all/vars.yml"
+          done
+
+  # ─── Molecule Tests ───────────────────────────────────────────────────────
+  molecule-test:
+    name: 🧪 Molecule Tests — ${{ matrix.role }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        role:
+          - common
+          - nginx
+          - postgresql
+          - security-hardening
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install ansible-core molecule molecule-plugins[docker] pytest-testinfra
+
+      - name: Run Molecule default scenario
+        working-directory: ansible/roles/${{ matrix.role }}
+        run: molecule test
+        env:
+          PY_COLORS: 1
+          ANSIBLE_FORCE_COLOR: 1
+
+  # ─── Packer Validation ────────────────────────────────────────────────────
+  packer-validate:
+    name: 📦 Packer Validate (Golden AMI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Packer
+        uses: hashicorp/setup-packer@main
+        with:
+          version: "1.10"
+
+      - name: Packer fmt check
+        run: packer fmt -check packer/
+
+      - name: Packer validate
+        run: packer validate packer/golden-ami.pkr.hcl
+        env:
+          PKR_VAR_aws_region: eu-west-3
+          PKR_VAR_skip_create_ami: "true"
+
+  # ─── Backstage Build ──────────────────────────────────────────────────────
+  backstage-build:
+    name: 🎭 Backstage Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backstage
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: yarn
+          cache-dependency-path: backstage/yarn.lock
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: TypeScript check
+        run: yarn tsc
+
+      - name: Lint
+        run: yarn lint:all
+
+      - name: Test
+        run: yarn test:all --ci --coverage
+
+      - name: Build
+        run: yarn build:all
+
+  # ─── Catalog Validation ───────────────────────────────────────────────────
+  catalog-validate:
+    name: 📋 Backstage Catalog Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate catalog entities
+        uses: RoadieHQ/roadie-backstage-entity-validator@v0.3.3
+        with:
+          path: "catalog/**/*.yaml"
+
+  # ─── Security ─────────────────────────────────────────────────────────────
+  security:
+    name: 🔐 Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Checkov on Ansible
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: ansible/
+          framework: ansible
+          output_format: sarif
+          output_file_path: checkov-ansible.sarif
+
+      - name: Upload results
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: checkov-ansible.sarif
+
+      - name: Scan for secrets
+        uses: trufflesecurity/trufflehog@main
+        with:
+          path: ./
+          base: ${{ github.event.repository.default_branch }}
+          head: HEAD

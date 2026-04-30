@@ -1,0 +1,267 @@
+name: 🚀 Self-Service Infrastructure Provisioning
+
+on:
+  # Triggered by Backstage plugin via repository_dispatch
+  repository_dispatch:
+    types:
+      - provision-vm
+      - provision-database
+      - provision-k8s-namespace
+      - deprovision-resource
+
+  # Or manually from GitHub UI
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Action to perform"
+        required: true
+        type: choice
+        options: [provision-vm, provision-database, provision-k8s-namespace, deprovision-resource]
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options: [dev, staging, prod]
+      requester:
+        description: "Requester (username)"
+        required: true
+      resource_name:
+        description: "Resource name (e.g. my-service-db)"
+        required: true
+      config_json:
+        description: "JSON config for the resource"
+        required: false
+        default: "{}"
+
+concurrency:
+  group: provision-${{ github.event.inputs.resource_name || github.event.client_payload.resource_name }}
+  cancel-in-progress: false
+
+jobs:
+  # ─── Parse & Validate Request ────────────────────────────────────────────
+  validate-request:
+    name: ✅ Validate Provisioning Request
+    runs-on: ubuntu-latest
+    outputs:
+      action: ${{ steps.parse.outputs.action }}
+      environment: ${{ steps.parse.outputs.environment }}
+      requester: ${{ steps.parse.outputs.requester }}
+      resource_name: ${{ steps.parse.outputs.resource_name }}
+      config: ${{ steps.parse.outputs.config }}
+      ticket_id: ${{ steps.parse.outputs.ticket_id }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Parse request
+        id: parse
+        run: |
+          # Support both workflow_dispatch and repository_dispatch
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            ACTION="${{ github.event.inputs.action }}"
+            ENV="${{ github.event.inputs.environment }}"
+            REQUESTER="${{ github.event.inputs.requester }}"
+            RESOURCE="${{ github.event.inputs.resource_name }}"
+            CONFIG='${{ github.event.inputs.config_json }}'
+          else
+            ACTION="${{ github.event.client_payload.action }}"
+            ENV="${{ github.event.client_payload.environment }}"
+            REQUESTER="${{ github.event.client_payload.requester }}"
+            RESOURCE="${{ github.event.client_payload.resource_name }}"
+            CONFIG='${{ toJson(github.event.client_payload.config) }}'
+          fi
+
+          echo "action=$ACTION"          >> $GITHUB_OUTPUT
+          echo "environment=$ENV"        >> $GITHUB_OUTPUT
+          echo "requester=$REQUESTER"    >> $GITHUB_OUTPUT
+          echo "resource_name=$RESOURCE" >> $GITHUB_OUTPUT
+          echo "config=$CONFIG"          >> $GITHUB_OUTPUT
+          echo "ticket_id=IDP-$(date +%s)" >> $GITHUB_OUTPUT
+
+      - name: Validate resource name format
+        run: |
+          RESOURCE="${{ steps.parse.outputs.resource_name }}"
+          if ! echo "$RESOURCE" | grep -qE '^[a-z][a-z0-9-]{2,30}$'; then
+            echo "❌ Invalid resource name: '$RESOURCE'"
+            echo "   Must match: ^[a-z][a-z0-9-]{2,30}$"
+            exit 1
+          fi
+          echo "✅ Resource name valid: $RESOURCE"
+
+      - name: Check production approval
+        if: steps.parse.outputs.environment == 'prod'
+        run: |
+          echo "⚠️  Production provisioning requires approval"
+          echo "   This job will pause for manual review"
+
+  # ─── Provision Virtual Machine ───────────────────────────────────────────
+  provision-vm:
+    name: 🖥️ Provision VM — ${{ needs.validate-request.outputs.resource_name }}
+    runs-on: ubuntu-latest
+    needs: validate-request
+    if: needs.validate-request.outputs.action == 'provision-vm'
+    environment:
+      name: ${{ needs.validate-request.outputs.environment }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: eu-west-3
+
+      - name: Terraform — Provision EC2
+        working-directory: terraform/environments/${{ needs.validate-request.outputs.environment }}
+        run: |
+          CONFIG='${{ needs.validate-request.outputs.config }}'
+          INSTANCE_TYPE=$(echo "$CONFIG" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('instance_type','t3.micro'))")
+
+          terraform init
+          terraform apply -auto-approve \
+            -target=module.vm \
+            -var="vm_name=${{ needs.validate-request.outputs.resource_name }}" \
+            -var="instance_type=$INSTANCE_TYPE" \
+            -var="owner=${{ needs.validate-request.outputs.requester }}"
+
+          # Export outputs for Ansible
+          terraform output -json > /tmp/tf_outputs.json
+
+      - name: Wait for EC2 to be ready
+        run: |
+          INSTANCE_ID=$(cat /tmp/tf_outputs.json | python3 -c "import sys,json; print(json.load(sys.stdin)['instance_id']['value'])")
+          aws ec2 wait instance-status-ok --instance-ids "$INSTANCE_ID"
+          echo "INSTANCE_IP=$(aws ec2 describe-instances --instance-ids $INSTANCE_ID \
+            --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text)" >> $GITHUB_ENV
+
+      - name: Install Python (required by Ansible)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Ansible
+        run: pip install ansible-core ansible boto3
+
+      - name: Install SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.ANSIBLE_SSH_PRIVATE_KEY }}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H "$INSTANCE_IP" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: Run Ansible — Configure VM
+        run: |
+          CONFIG='${{ needs.validate-request.outputs.config }}'
+          ROLES=$(echo "$CONFIG" | python3 -c "import sys,json; d=json.load(sys.stdin); print(','.join(d.get('roles',['common','security-hardening'])))")
+
+          ansible-playbook ansible/playbooks/provision-vm.yml \
+            -i "$INSTANCE_IP," \
+            --private-key ~/.ssh/id_rsa \
+            --user ec2-user \
+            -e "vm_name=${{ needs.validate-request.outputs.resource_name }}" \
+            -e "environment=${{ needs.validate-request.outputs.environment }}" \
+            -e "owner=${{ needs.validate-request.outputs.requester }}" \
+            -e "roles_to_apply=$ROLES" \
+            -e "ticket_id=${{ needs.validate-request.outputs.ticket_id }}" \
+            -v
+
+      - name: Register in Backstage catalog
+        run: |
+          chmod +x scripts/register-catalog-entity.sh
+          ./scripts/register-catalog-entity.sh \
+            --type vm \
+            --name "${{ needs.validate-request.outputs.resource_name }}" \
+            --owner "${{ needs.validate-request.outputs.requester }}" \
+            --env "${{ needs.validate-request.outputs.environment }}" \
+            --ip "$INSTANCE_IP"
+
+      - name: Notify requester
+        if: always()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "${{ job.status == 'success' && '✅' || '❌' }} VM *${{ needs.validate-request.outputs.resource_name }}* provisioned for @${{ needs.validate-request.outputs.requester }}",
+              "attachments": [{
+                "color": "${{ job.status == 'success' && 'good' || 'danger' }}",
+                "fields": [
+                  {"title": "Environment", "value": "${{ needs.validate-request.outputs.environment }}", "short": true},
+                  {"title": "Ticket", "value": "${{ needs.validate-request.outputs.ticket_id }}", "short": true},
+                  {"title": "IP", "value": "${{ env.INSTANCE_IP }}", "short": true}
+                ]
+              }]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  # ─── Provision Database ───────────────────────────────────────────────────
+  provision-database:
+    name: 🗄️ Provision Database — ${{ needs.validate-request.outputs.resource_name }}
+    runs-on: ubuntu-latest
+    needs: validate-request
+    if: needs.validate-request.outputs.action == 'provision-database'
+    environment:
+      name: ${{ needs.validate-request.outputs.environment }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: eu-west-3
+
+      - name: Provision RDS instance
+        run: |
+          CONFIG='${{ needs.validate-request.outputs.config }}'
+          DB_ENGINE=$(echo "$CONFIG" | python3 -c "import sys,json; print(json.load(sys.stdin).get('engine','postgres'))")
+          DB_SIZE=$(echo "$CONFIG" | python3 -c "import sys,json; print(json.load(sys.stdin).get('size','db.t3.micro'))")
+
+          cd terraform/environments/${{ needs.validate-request.outputs.environment }}
+          terraform init
+          terraform apply -auto-approve \
+            -target=module.rds \
+            -var="db_name=${{ needs.validate-request.outputs.resource_name }}" \
+            -var="db_engine=$DB_ENGINE" \
+            -var="instance_class=$DB_SIZE"
+
+      - name: Run Ansible — Init database
+        run: |
+          ansible-playbook ansible/playbooks/provision-database.yml \
+            -i ansible/inventory/ \
+            -e "db_name=${{ needs.validate-request.outputs.resource_name }}" \
+            -e "environment=${{ needs.validate-request.outputs.environment }}" \
+            -e "owner=${{ needs.validate-request.outputs.requester }}"
+
+  # ─── Provision K8s Namespace ──────────────────────────────────────────────
+  provision-k8s-namespace:
+    name: ☸️ Provision K8s Namespace — ${{ needs.validate-request.outputs.resource_name }}
+    runs-on: ubuntu-latest
+    needs: validate-request
+    if: needs.validate-request.outputs.action == 'provision-k8s-namespace'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS & kubectl
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: eu-west-3
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name idp-platform-${{ needs.validate-request.outputs.environment }}
+
+      - name: Run Ansible — Provision namespace
+        run: |
+          ansible-playbook ansible/playbooks/provision-k8s-namespace.yml \
+            -i ansible/inventory/ \
+            -e "namespace=${{ needs.validate-request.outputs.resource_name }}" \
+            -e "owner=${{ needs.validate-request.outputs.requester }}" \
+            -e "environment=${{ needs.validate-request.outputs.environment }}" \
+            -e "@<(echo '${{ needs.validate-request.outputs.config }}')"

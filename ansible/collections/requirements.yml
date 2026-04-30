@@ -1,0 +1,37 @@
+---
+# ──────────────────────────────────────────────────────────────────────────────
+# Ansible Galaxy Collections — IDP Platform
+# Install: ansible-galaxy collection install -r collections/requirements.yml
+# ──────────────────────────────────────────────────────────────────────────────
+
+collections:
+  # AWS
+  - name: amazon.aws
+    version: ">=7.0.0"
+  - name: community.aws
+    version: ">=7.0.0"
+
+  # Kubernetes
+  - name: kubernetes.core
+    version: ">=3.0.0"
+
+  # System
+  - name: ansible.posix
+    version: ">=1.5.0"
+  - name: community.general
+    version: ">=8.0.0"
+  - name: community.crypto
+    version: ">=2.18.0"
+
+  # Docker
+  - name: community.docker
+    version: ">=3.7.0"
+
+  # PostgreSQL
+  - name: community.postgresql
+    version: ">=3.3.0"
+
+roles:
+  - name: geerlingguy.docker
+    version: "7.0.2"
+    src: https://github.com/geerlingguy/ansible-role-docker

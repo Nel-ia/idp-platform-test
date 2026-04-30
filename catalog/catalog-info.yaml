@@ -1,0 +1,190 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# Backstage Catalog — IDP Platform Software Catalog Entities
+# Register all services, APIs, resources, and teams managed by the platform
+# ──────────────────────────────────────────────────────────────────────────────
+
+---
+# ─── System ───────────────────────────────────────────────────────────────────
+apiVersion: backstage.io/v1alpha1
+kind: System
+metadata:
+  name: idp-platform
+  title: Internal Developer Platform
+  description: >
+    The IDP enables developers to self-service infrastructure provisioning,
+    standardized deployments, and centralized observability.
+  tags:
+    - platform-engineering
+    - self-service
+    - devops
+  annotations:
+    backstage.io/techdocs-ref: dir:.
+    github.com/project-slug: Nel-ia/idp-platform
+spec:
+  owner: platform-team
+  domain: platform
+
+---
+# ─── Team ────────────────────────────────────────────────────────────────────
+apiVersion: backstage.io/v1alpha1
+kind: Group
+metadata:
+  name: platform-team
+  title: Platform Engineering Team
+  description: Team responsible for the Internal Developer Platform
+spec:
+  type: team
+  profile:
+    displayName: Platform Team
+    email: platform@Nel-ia.com
+  children: []
+
+---
+# ─── Self-Service API ─────────────────────────────────────────────────────────
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: self-service-api
+  title: Self-Service Provisioning API
+  description: >
+    Backend API that triggers GitHub Actions workflows for infrastructure
+    provisioning on behalf of developers.
+  tags:
+    - api
+    - provisioning
+    - platform
+  annotations:
+    backstage.io/techdocs-ref: dir:./docs
+    github.com/project-slug: Nel-ia/idp-platform
+    backstage.io/kubernetes-label-selector: "app.kubernetes.io/name=self-service-api"
+    prometheus.io/alert: "SelfServiceAPIDown"
+  links:
+    - url: https://idp-platform.example.com/docs
+      title: API Documentation
+      icon: docs
+    - url: https://grafana.example.com/d/idp-api
+      title: Grafana Dashboard
+      icon: dashboard
+    - url: https://github.com/Nel-ia/idp-platform/actions
+      title: CI/CD Pipelines
+      icon: github
+spec:
+  type: service
+  lifecycle: production
+  owner: platform-team
+  system: idp-platform
+  providesApis:
+    - self-service-api
+
+---
+# ─── Self-Service API Definition ─────────────────────────────────────────────
+apiVersion: backstage.io/v1alpha1
+kind: API
+metadata:
+  name: self-service-api
+  title: Self-Service Infrastructure API
+  description: REST API for self-service infrastructure provisioning
+  tags:
+    - rest
+    - provisioning
+spec:
+  type: openapi
+  lifecycle: production
+  owner: platform-team
+  system: idp-platform
+  definition: |
+    openapi: "3.0.0"
+    info:
+      title: Self-Service API
+      version: "1.0.0"
+    paths:
+      /api/provision:
+        post:
+          summary: Provision a new resource
+          requestBody:
+            required: true
+            content:
+              application/json:
+                schema:
+                  type: object
+                  required: [action, environment, resource_name]
+                  properties:
+                    action:
+                      type: string
+                      enum: [provision-vm, provision-database, provision-k8s-namespace]
+                    environment:
+                      type: string
+                      enum: [dev, staging, prod]
+                    resource_name:
+                      type: string
+                      pattern: "^[a-z][a-z0-9-]{2,30}$"
+                    config:
+                      type: object
+          responses:
+            "202":
+              description: Provisioning job accepted
+              content:
+                application/json:
+                  schema:
+                    type: object
+                    properties:
+                      ticketId:
+                        type: string
+                      workflowRunUrl:
+                        type: string
+
+---
+# ─── Golden AMI Resource ─────────────────────────────────────────────────────
+apiVersion: backstage.io/v1alpha1
+kind: Resource
+metadata:
+  name: golden-ami
+  title: Golden AMI (Ubuntu 22.04 Hardened)
+  description: >
+    Pre-hardened base AMI built with Packer + Ansible.
+    CIS Level 1 compliant, includes monitoring agent and security tooling.
+  tags:
+    - aws
+    - ami
+    - packer
+    - cis-benchmark
+  annotations:
+    aws/ami-id: ami-0xxxxxxxxxxxxxxxxx
+    aws/region: eu-west-3
+    packer/build-version: "1.0.0"
+spec:
+  type: cloud-resource
+  lifecycle: production
+  owner: platform-team
+  system: idp-platform
+
+---
+# ─── Example: Provisioned VM (auto-registered by pipeline) ───────────────────
+apiVersion: backstage.io/v1alpha1
+kind: Resource
+metadata:
+  name: my-service-api-vm
+  title: my-service-api (Dev VM)
+  description: Auto-provisioned VM for my-service-api team — ticket IDP-1713123456
+  tags:
+    - vm
+    - ec2
+    - dev
+  annotations:
+    idp.platform/ticket: IDP-1713123456
+    idp.platform/provisioned-at: "2024-04-15T10:23:00Z"
+    aws/instance-id: i-0xxxxxxxxxxxxxxxxx
+    aws/instance-type: t3.micro
+    aws/region: eu-west-3
+    aws/private-ip: "10.10.1.45"
+  links:
+    - url: https://eu-west-3.console.aws.amazon.com/ec2/v2/home
+      title: AWS Console
+      icon: cloud
+spec:
+  type: vm
+  lifecycle: production
+  owner: my-service-team
+  system: idp-platform
+  dependsOn:
+    - resource:golden-ami

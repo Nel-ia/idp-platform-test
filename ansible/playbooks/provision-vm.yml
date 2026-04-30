@@ -1,0 +1,128 @@
+---
+# ──────────────────────────────────────────────────────────────────────────────
+# Playbook: provision-vm.yml
+# Description: Provision and configure a new VM via the IDP self-service portal
+# Triggered by: GitHub Actions CD pipeline (repository_dispatch from Backstage)
+# ──────────────────────────────────────────────────────────────────────────────
+
+- name: Provision VM — Base Configuration
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    vm_name: "{{ vm_name | mandatory }}"
+    environment: "{{ environment | default('dev') }}"
+    owner: "{{ owner | mandatory }}"
+    ticket_id: "{{ ticket_id | default('manual') }}"
+    roles_to_apply: "{{ roles_to_apply | default('common,security-hardening') }}"
+
+  pre_tasks:
+    - name: Display provisioning info
+      ansible.builtin.debug:
+        msg:
+          - "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          - "  IDP Platform — VM Provisioning"
+          - "  VM Name    : {{ vm_name }}"
+          - "  Environment: {{ environment }}"
+          - "  Owner      : {{ owner }}"
+          - "  Ticket     : {{ ticket_id }}"
+          - "  Host       : {{ inventory_hostname }}"
+          - "  OS         : {{ ansible_distribution }} {{ ansible_distribution_version }}"
+          - "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+      tags: always
+
+    - name: Validate OS compatibility
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution in ['Ubuntu', 'Debian', 'Rocky', 'AlmaLinux', 'CentOS']
+          - ansible_distribution_major_version | int >= 20
+        fail_msg: >
+          Unsupported OS: {{ ansible_distribution }} {{ ansible_distribution_version }}.
+          Supported: Ubuntu 20+, Debian 11+, Rocky/AlmaLinux 8+
+        success_msg: "✅ OS compatible: {{ ansible_distribution }} {{ ansible_distribution_version }}"
+      tags: always
+
+    - name: Record provisioning start time
+      ansible.builtin.set_fact:
+        provision_start_time: "{{ ansible_date_time.epoch }}"
+      tags: always
+
+  roles:
+    - role: common
+      tags: common
+
+    - role: security-hardening
+      when: "'security-hardening' in roles_to_apply"
+      tags: security
+
+    - role: monitoring-agent
+      when: "'monitoring-agent' in roles_to_apply"
+      tags: monitoring
+
+    - role: docker
+      when: "'docker' in roles_to_apply"
+      tags: docker
+
+    - role: nginx
+      when: "'nginx' in roles_to_apply"
+      tags: nginx
+
+    - role: postgresql
+      when: "'postgresql' in roles_to_apply"
+      tags: postgresql
+
+  post_tasks:
+    - name: Compute provisioning duration
+      ansible.builtin.set_fact:
+        provision_duration: "{{ ansible_date_time.epoch | int - provision_start_time | int }}"
+      tags: always
+
+    - name: Run final connectivity checks
+      ansible.builtin.wait_for:
+        port: "{{ item }}"
+        host: "{{ ansible_host }}"
+        timeout: 10
+      loop: "{{ [22] + ([80] if 'nginx' in roles_to_apply else []) + ([5432] if 'postgresql' in roles_to_apply else []) }}"
+      delegate_to: localhost
+      become: false
+      tags: validation
+
+    - name: Verify IDP metadata
+      ansible.builtin.slurp:
+        src: /etc/idp-metadata
+      register: idp_meta
+      tags: validation
+
+    - name: Write provisioning report
+      ansible.builtin.copy:
+        content: |
+          ══════════════════════════════════════════════
+          IDP Platform — Provisioning Report
+          ══════════════════════════════════════════════
+          VM Name     : {{ vm_name }}
+          Environment : {{ environment }}
+          Owner       : {{ owner }}
+          Ticket      : {{ ticket_id }}
+          Hostname    : {{ inventory_hostname }}
+          IP Address  : {{ ansible_default_ipv4.address }}
+          OS          : {{ ansible_distribution }} {{ ansible_distribution_version }}
+          Kernel      : {{ ansible_kernel }}
+          Roles applied: {{ roles_to_apply }}
+          Duration    : {{ provision_duration }}s
+          Status      : SUCCESS
+          Timestamp   : {{ ansible_date_time.iso8601 }}
+          ══════════════════════════════════════════════
+        dest: /var/log/idp-provisioning-{{ ticket_id }}.log
+        mode: "0640"
+      tags: report
+
+    - name: Display provisioning summary
+      ansible.builtin.debug:
+        msg:
+          - "✅ VM provisioning completed successfully!"
+          - "   Duration : {{ provision_duration }}s"
+          - "   IP       : {{ ansible_default_ipv4.address }}"
+          - "   Roles    : {{ roles_to_apply }}"
+          - "   Report   : /var/log/idp-provisioning-{{ ticket_id }}.log"
+      tags: always

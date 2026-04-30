@@ -1,0 +1,201 @@
+---
+# ──────────────────────────────────────────────────────────────────────────────
+# Role: common
+# Description: Baseline configuration applied to ALL managed servers
+# Covers: packages, timezone, hostname, sysctl, swap, users, motd
+# ──────────────────────────────────────────────────────────────────────────────
+
+- name: Gather OS-specific variables
+  ansible.builtin.include_vars: "{{ ansible_os_family | lower }}.yml"
+  failed_when: false
+  tags: always
+
+# ─── System Packages ──────────────────────────────────────────────────────────
+- name: Update package cache
+  ansible.builtin.package:
+    update_cache: true
+    cache_valid_time: 3600
+  when: ansible_os_family == 'Debian'
+  tags: packages
+
+- name: Install common packages
+  ansible.builtin.package:
+    name: "{{ common_packages }}"
+    state: present
+  tags: packages
+
+- name: Remove unwanted packages
+  ansible.builtin.package:
+    name: "{{ common_packages_remove | default([]) }}"
+    state: absent
+  tags: packages
+
+# ─── Timezone ─────────────────────────────────────────────────────────────────
+- name: Set timezone
+  community.general.timezone:
+    name: "{{ common_timezone }}"
+  notify: Restart cron
+  tags: timezone
+
+# ─── Hostname ─────────────────────────────────────────────────────────────────
+- name: Set hostname
+  ansible.builtin.hostname:
+    name: "{{ inventory_hostname }}"
+  tags: hostname
+
+- name: Update /etc/hosts
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: "^127\\.0\\.1\\.1"
+    line: "127.0.1.1 {{ inventory_hostname }} {{ inventory_hostname_short }}"
+    state: present
+  tags: hostname
+
+# ─── Sysctl Hardening ─────────────────────────────────────────────────────────
+- name: Apply sysctl parameters
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_set: true
+    state: present
+    reload: true
+  loop: "{{ common_sysctl_params | dict2items }}"
+  tags: sysctl
+
+# ─── Swap ─────────────────────────────────────────────────────────────────────
+- name: Disable swap (required for Kubernetes nodes)
+  when: common_disable_swap | default(false)
+  block:
+    - name: Disable swap immediately
+      ansible.builtin.command: swapoff -a
+      changed_when: false
+
+    - name: Remove swap from fstab
+      ansible.builtin.replace:
+        path: /etc/fstab
+        regexp: '^([^#].*\s+swap\s+.*)$'
+        replace: '# \1'
+  tags: swap
+
+# ─── System Users ─────────────────────────────────────────────────────────────
+- name: Create system groups
+  ansible.builtin.group:
+    name: "{{ item.name }}"
+    gid: "{{ item.gid | default(omit) }}"
+    state: present
+  loop: "{{ common_groups | default([]) }}"
+  tags: users
+
+- name: Create system users
+  ansible.builtin.user:
+    name: "{{ item.name }}"
+    uid: "{{ item.uid | default(omit) }}"
+    group: "{{ item.group | default(item.name) }}"
+    groups: "{{ item.groups | default([]) }}"
+    shell: "{{ item.shell | default('/bin/bash') }}"
+    create_home: "{{ item.create_home | default(true) }}"
+    comment: "{{ item.comment | default('') }}"
+    state: present
+  loop: "{{ common_users | default([]) }}"
+  no_log: true
+  tags: users
+
+- name: Set authorized SSH keys
+  ansible.posix.authorized_key:
+    user: "{{ item.0.name }}"
+    key: "{{ item.1 }}"
+    exclusive: false
+    state: present
+  loop: "{{ common_users | default([]) | subelements('ssh_keys', skip_missing=True) }}"
+  no_log: true
+  tags: users
+
+# ─── Sudoers ──────────────────────────────────────────────────────────────────
+- name: Configure sudoers drop-in
+  ansible.builtin.template:
+    src: sudoers.j2
+    dest: /etc/sudoers.d/{{ item.name }}
+    mode: "0440"
+    validate: visudo -cf %s
+  loop: "{{ common_sudoers | default([]) }}"
+  tags: sudoers
+
+# ─── NTP / Chrony ─────────────────────────────────────────────────────────────
+- name: Install and configure chrony
+  when: common_configure_ntp | default(true)
+  block:
+    - name: Install chrony
+      ansible.builtin.package:
+        name: chrony
+        state: present
+
+    - name: Configure chrony
+      ansible.builtin.template:
+        src: chrony.conf.j2
+        dest: /etc/chrony.conf
+        mode: "0644"
+      notify: Restart chrony
+
+    - name: Enable and start chrony
+      ansible.builtin.service:
+        name: chronyd
+        state: started
+        enabled: true
+  tags: ntp
+
+# ─── MOTD / Banner ────────────────────────────────────────────────────────────
+- name: Deploy MOTD banner
+  ansible.builtin.template:
+    src: motd.j2
+    dest: /etc/motd
+    mode: "0644"
+  tags: motd
+
+- name: Configure login banner (/etc/issue.net)
+  ansible.builtin.template:
+    src: issue.net.j2
+    dest: /etc/issue.net
+    mode: "0644"
+  tags: motd
+
+# ─── Log Rotation ─────────────────────────────────────────────────────────────
+- name: Configure logrotate
+  ansible.builtin.template:
+    src: logrotate-common.j2
+    dest: /etc/logrotate.d/idp-common
+    mode: "0644"
+  tags: logging
+
+# ─── Auto-updates ─────────────────────────────────────────────────────────────
+- name: Configure unattended-upgrades (security patches)
+  when:
+    - ansible_os_family == 'Debian'
+    - common_unattended_upgrades | default(true)
+  block:
+    - name: Install unattended-upgrades
+      ansible.builtin.package:
+        name: [unattended-upgrades, apt-listchanges]
+        state: present
+
+    - name: Configure unattended-upgrades
+      ansible.builtin.template:
+        src: 50unattended-upgrades.j2
+        dest: /etc/apt/apt.conf.d/50unattended-upgrades
+        mode: "0644"
+  tags: updates
+
+# ─── IDP Metadata Tag ─────────────────────────────────────────────────────────
+- name: Write IDP metadata file
+  ansible.builtin.copy:
+    content: |
+      # IDP Platform — Managed Host Metadata
+      # This file is generated automatically. Do not edit manually.
+      idp_managed=true
+      environment={{ environment | default('unknown') }}
+      owner={{ owner | default('unknown') }}
+      ticket={{ ticket_id | default('manual') }}
+      provisioned_at={{ ansible_date_time.iso8601 }}
+      ansible_version={{ ansible_version.full }}
+    dest: /etc/idp-metadata
+    mode: "0644"
+  tags: metadata
